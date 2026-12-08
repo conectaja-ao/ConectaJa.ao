@@ -1,7 +1,7 @@
 {
-  "versionCode": 2,
-  "versionName": "1.0.1",
-  "bytes": 15197461,
-  "apk": "https://github.com/conectaja-ao/ConectaJa.ao/releases/download/negocios-v1.0.1/conectaja-negocios.apk",
-  "novidades": "Entrar com Google já funciona, e os pedidos de plano chegam à ConectaJá"
+  "versionCode": 3,
+  "versionName": "1.0.2",
+  "bytes": 15198573,
+  "apk": "https://github.com/conectaja-ao/ConectaJa.ao/releases/download/negocios-v1.0.2/conectaja-negocios.apk",
+  "novidades": "A app passa a actualizar-se por dentro"
 }
