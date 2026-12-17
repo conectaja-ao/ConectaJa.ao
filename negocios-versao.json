@@ -1,7 +1,7 @@
 {
-  "versionCode": 5,
-  "versionName": "1.0.4",
+  "versionCode": 6,
+  "versionName": "1.0.5",
   "bytes": 15552419,
-  "apk": "https://github.com/conectaja-ao/ConectaJa.ao/releases/download/negocios-v1.0.4/conectaja-negocios.apk",
-  "novidades": "Aparência nova, letra maior e o logótipo da ConectaJá no talão"
+  "apk": "https://github.com/conectaja-ao/ConectaJa.ao/releases/download/negocios-v1.0.5/conectaja-negocios.apk",
+  "novidades": "As fotos dos produtos passam a aparecer nos outros aparelhos da loja"
 }
