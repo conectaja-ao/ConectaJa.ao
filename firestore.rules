@@ -11,9 +11,49 @@ service cloud.firestore {
       return request.auth.uid == uid;
     }
 
-    // Administração (avisos para todos os utilizadores da app).
+    // A conta principal da Conecta Já: só ela escolhe quem faz parte da administração.
+    function isDono() {
+      return isLoggedIn() && request.auth.token.get('email', '') == 'conectaja.ao@gmail.com';
+    }
+    // Administração: a conta principal e a equipa que ela autorizou, sempre com o email confirmado.
     function isAdmin() {
-      return isLoggedIn() && request.auth.token.email == 'conectaja.ao@gmail.com';
+      return isDono() || (isLoggedIn()
+        && request.auth.token.get('email_verified', false) == true
+        && exists(/databases/$(database)/documents/administradores/$(request.auth.token.email)));
+    }
+    // Conta suspensa: até uma data, ou sem fim (ate == 0). Não cria nem muda nada.
+    function suspenso() {
+      let conta = /databases/$(database)/documents/suspensoes/$(request.auth.uid);
+      return exists(conta) && (get(conta).data.ate == 0 || get(conta).data.ate > request.time.toMillis());
+    }
+
+    // ── Administração ──
+    match /administradores/{email} {
+      allow get: if isDono() || (isLoggedIn() && request.auth.token.get('email', '') == email);
+      allow list, delete: if isDono();
+      allow create, update: if isDono()
+        && request.resource.data.keys().hasOnly(['nome', 'criadoEm'])
+        && request.resource.data.nome is string && request.resource.data.nome.size() <= 80;
+    }
+    match /suspensoes/{uid} {
+      // A própria pessoa lê o motivo.
+      allow read: if isAdmin() || (isLoggedIn() && isOwner(uid));
+      allow create, update: if isAdmin()
+        && request.resource.data.motivo is string && request.resource.data.motivo.size() >= 5 && request.resource.data.motivo.size() <= 300
+        && request.resource.data.ate is int && request.resource.data.ate >= 0;
+      allow delete: if isAdmin();
+    }
+    // Registo da administração: notas, contactos e acções. Ninguém o altera nem apaga.
+    match /adminRegisto/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['alvo', 'alvoNome', 'tipo', 'texto', 'por', 'criadoEm'])
+        && request.resource.data.alvo is string && request.resource.data.alvo.size() <= 200
+        && request.resource.data.alvoNome is string && request.resource.data.alvoNome.size() <= 120
+        && request.resource.data.tipo in ['nota', 'contacto', 'accao']
+        && request.resource.data.texto is string && request.resource.data.texto.size() >= 1 && request.resource.data.texto.size() <= 1000
+        && request.resource.data.por == request.auth.token.email
+        && request.resource.data.criadoEm == request.time;
     }
 
     function isParticipant(convData) {
@@ -34,8 +74,8 @@ service cloud.firestore {
       // Criação: só o próprio, e sem campos privilegiados
       // (plan/planUntil/verificationLevel só via Console;
       //  verified/rating/reviews têm de nascer com os valores neutros)
-      allow create: if isLoggedIn() && isOwner(uid)
-        && !request.resource.data.keys().hasAny(['plan', 'planUntil', 'verificationLevel'])
+      allow create: if isLoggedIn() && isOwner(uid) && !suspenso()
+        && !request.resource.data.keys().hasAny(['plan', 'planUntil', 'verificationLevel', 'suspensoAte'])
         && request.resource.data.get('verified', false) == false
         && request.resource.data.get('rating', 0) == 0
         && request.resource.data.get('reviews', 0) == 0;
@@ -47,14 +87,15 @@ service cloud.firestore {
       //     rating+reviews (recálculo automático do sistema de avaliações)
       allow update: if isLoggedIn() && (
         (isOwner(uid) && !request.resource.data.diff(resource.data).affectedKeys()
-          .hasAny(['verified', 'verificationLevel', 'plan', 'planUntil', 'rating', 'reviews']))
+          .hasAny(['verified', 'verificationLevel', 'plan', 'planUntil', 'rating', 'reviews', 'suspensoAte'])
+          && !suspenso())
         ||
         (request.resource.data.diff(resource.data).affectedKeys()
           .hasOnly(['rating', 'reviews']))
         ||
-        // c) a administração activa ou retira o Destaque (só plan/planUntil), depois de confirmar o pagamento
+        // c) a administração: Destaque (depois de confirmar o pagamento), verificação e suspensão
         (isAdmin() && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['plan', 'planUntil']))
+          .hasOnly(['plan', 'planUntil', 'verified', 'verificationLevel', 'suspensoAte']))
       );
 
       // Eliminação de conta: só o próprio
@@ -74,13 +115,20 @@ service cloud.firestore {
 
     // ── Pedidos de serviço (a app usa a coleção "orders") ──
     match /orders/{orderId} {
-      // Só o cliente e o prestador envolvidos veem o pedido
+      // Só o cliente e o prestador envolvidos veem o pedido, e a administração para dar apoio
       allow read: if isLoggedIn() &&
         (isOwner(resource.data.clientId) || isOwner(resource.data.providerId));
+      allow read: if isAdmin();
+      // A administração cancela, corrige o estado e regista o Pagamento Seguro. O resto do pedido não se toca.
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'paymentStatus', 'motivoCancelamento', 'updatedAt'])
+        && request.resource.data.status in ['pending', 'accepted', 'in_progress', 'completed', 'cancelled']
+        && request.resource.data.get('paymentStatus', 'none') in ['none', 'held', 'released'];
 
       // Criação: só o próprio cliente, sempre pendente e sem pagamento
       // (paymentStatus held/released só via Console — escrow manual)
-      allow create: if isLoggedIn()
+      allow create: if isLoggedIn() && !suspenso()
         && request.resource.data.clientId == request.auth.uid
         && request.resource.data.status == 'pending'
         && request.resource.data.get('paymentStatus', 'none') == 'none';
@@ -88,7 +136,7 @@ service cloud.firestore {
       // Atualização: só o prestador do pedido, apenas nos campos do fluxo
       // (aceitar com orçamento, iniciar, concluir, recusar)
       allow update: if isLoggedIn()
-        && isOwner(resource.data.providerId)
+        && isOwner(resource.data.providerId) && !suspenso()
         && request.resource.data.diff(resource.data).affectedKeys()
           .hasOnly(['status', 'quote', 'quoteNote', 'updatedAt'])
         && request.resource.data.status in ['accepted', 'in_progress', 'completed', 'cancelled'];
@@ -97,8 +145,11 @@ service cloud.firestore {
     // ── Pedidos de verificação de identidade (BI) ──
     match /verificationRequests/{uid} {
       allow read: if isLoggedIn() && isOwner(uid);
-      // O utilizador só consegue submeter como "pending" —
-      // aprovar/rejeitar é exclusivo do Console (admin)
+      allow read: if isAdmin();
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'rejectReason', 'reviewedAt'])
+        && request.resource.data.status in ['approved', 'rejected'];
+      // O utilizador só consegue submeter como "pending": aprovar ou rejeitar é com a administração
       allow create, update: if isLoggedIn() && isOwner(uid)
         && request.resource.data.status == 'pending';
     }
@@ -109,8 +160,8 @@ service cloud.firestore {
       allow get: if isLoggedIn();
       // Listar todos (enviar um aviso a toda a gente) só a administração
       allow list: if isAdmin();
-      // Cada um só mexe nos seus
-      allow write: if isLoggedIn() && isOwner(uid);
+      // Cada um só mexe nos seus. 'administracao' junta os telemóveis da equipa, para receberem os alertas.
+      allow write: if (isLoggedIn() && isOwner(uid)) || (uid == 'administracao' && isAdmin());
     }
 
     // ── Estatísticas globais (contadores da homepage) ──
@@ -147,7 +198,7 @@ service cloud.firestore {
       );
 
       // Criação: utilizador tem de ser participante nos dados que está a escrever
-      allow create: if isLoggedIn() &&
+      allow create: if isLoggedIn() && !suspenso() &&
         isParticipant(request.resource.data);
 
       // Actualização: só participantes existentes
@@ -159,7 +210,7 @@ service cloud.firestore {
         allow read: if isLoggedIn() &&
           isParticipant(get(/databases/$(database)/documents/conversations/$(convId)).data);
 
-        allow create: if isLoggedIn() &&
+        allow create: if isLoggedIn() && !suspenso() &&
           isParticipant(get(/databases/$(database)/documents/conversations/$(convId)).data) &&
           request.resource.data.senderId == request.auth.uid;
       }
@@ -171,11 +222,12 @@ service cloud.firestore {
       allow read: if true;
 
       // Só utilizadores autenticados podem criar
-      allow create: if isLoggedIn() &&
+      allow create: if isLoggedIn() && !suspenso() &&
         request.resource.data.uid == request.auth.uid;
 
-      // Só o autor pode apagar ou editar o conteúdo
+      // Só o autor pode apagar ou editar o conteúdo; a administração retira o que foi denunciado
       allow delete: if isLoggedIn() && isOwner(resource.data.uid);
+      allow delete: if isAdmin();
       allow update: if isLoggedIn() && (
         // Autor pode editar tudo
         isOwner(resource.data.uid) ||
@@ -187,9 +239,9 @@ service cloud.firestore {
       // Comentários dentro de cada post
       match /comments/{commentId} {
         allow read:   if true;
-        allow create: if isLoggedIn() &&
+        allow create: if isLoggedIn() && !suspenso() &&
           request.resource.data.uid == request.auth.uid;
-        allow delete: if isLoggedIn() && isOwner(resource.data.uid);
+        allow delete: if (isLoggedIn() && isOwner(resource.data.uid)) || isAdmin();
         allow update: if isLoggedIn() && isOwner(resource.data.uid);
       }
     }
@@ -197,7 +249,7 @@ service cloud.firestore {
     // ── Bisno — Denúncias ──
     match /reports/{reportId} {
       allow create: if isLoggedIn();
-      allow read, update, delete: if false; // só admins
+      allow read, update, delete: if isAdmin();
     }
 
     // ── Notificações pendentes ──
@@ -210,7 +262,7 @@ service cloud.firestore {
     match /reviews/{reviewId} {
       allow read: if true;
       // Criação: o autor é o próprio (o código grava clientId, não authorId)
-      allow create: if isLoggedIn()
+      allow create: if isLoggedIn() && !suspenso()
         && request.resource.data.clientId == request.auth.uid
         && request.resource.data.rating is number
         && request.resource.data.rating >= 1
@@ -222,7 +274,7 @@ service cloud.firestore {
         && request.resource.data.rating is number
         && request.resource.data.rating >= 1
         && request.resource.data.rating <= 5;
-      allow delete: if isLoggedIn() && isOwner(resource.data.clientId);
+      allow delete: if (isLoggedIn() && isOwner(resource.data.clientId)) || isAdmin();
     }
 
     // ── Negócios (lojas com catálogo) ──
@@ -329,6 +381,7 @@ service cloud.firestore {
 
     // Os pedidos a lojas de um cliente, em todos os negócios (separador Lojas em Pedidos).
     match /{caminho=**}/pedidos/{pedidoId} {
+      allow list: if isAdmin();
       allow list: if isLoggedIn() && resource.data.clienteUid == request.auth.uid;
     }
     match /{caminho=**}/reservas/{reservaId} {
@@ -369,7 +422,7 @@ service cloud.firestore {
         || (isLoggedIn() && request.auth.uid in resource.data.membros);
 
       // Nasce como rascunho, sem selo e no plano grátis.
-      allow create: if isLoggedIn()
+      allow create: if isLoggedIn() && !suspenso()
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.status == 'rascunho'
         && request.resource.data.verificado == false
@@ -417,7 +470,7 @@ service cloud.firestore {
 
       match /pedidos/{pedidoId} {
         allow get, list: if isLoggedIn() && (resource.data.clienteUid == request.auth.uid || podeGerir(negocio()));
-        allow create: if isLoggedIn() && pedidoValido(database, request.resource.data, negocio(), negocioId);
+        allow create: if isLoggedIn() && !suspenso() && pedidoValido(database, request.resource.data, negocio(), negocioId);
         allow update: if isLoggedIn() && (
           (podeGerir(negocio())
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'pago', 'updatedAt'])
@@ -605,6 +658,95 @@ service cloud.firestore {
         && request.resource.data.alvara is string && request.resource.data.alvara.size() > 0
         && request.resource.data.fachada is string && request.resource.data.fachada.size() > 0
       );
+    }
+
+    // ---------- ConectaJá Negócios (app de gestão) ----------
+
+    // Índice de cada negócio de gestão: quem é o dono e que contas podem sincronizar.
+    function gestao(id) {
+      return get(/databases/$(database)/documents/negociosGestao/$(id)).data;
+    }
+    function eDaGestao(id) {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/negociosGestao/$(id))
+        && request.auth.uid in gestao(id).uids;
+    }
+
+    match /negociosGestao/{id} {
+      // Quem já é da equipa, ou quem foi convidado pelo telefone.
+      allow read: if request.auth != null
+        && (request.auth.uid in resource.data.uids
+            || (request.auth.token.email != null
+                && request.auth.token.email in resource.data.get('convites', [])));
+
+      // Só o próprio cria, e só como dono. Se o ID for de uma Montra, tem de ser o dono dessa Montra.
+      allow create: if request.auth != null
+        && request.resource.data.donoUid == request.auth.uid
+        && request.resource.data.uids == [request.auth.uid]
+        && (!exists(/databases/$(database)/documents/negocios/$(id))
+            || get(/databases/$(database)/documents/negocios/$(id)).data.ownerUid == request.auth.uid);
+
+      // O dono muda tudo menos o dono: convidar, suspender e voltar a activar pessoas.
+      allow update: if request.auth != null
+        && resource.data.donoUid == request.auth.uid
+        && request.resource.data.donoUid == resource.data.donoUid;
+
+      // O convidado entra: junta só a própria conta a "uids" e tira só o próprio email de "convites".
+      allow update: if request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email in resource.data.get('convites', [])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uids', 'convites'])
+        && request.resource.data.uids.toSet()
+             == resource.data.uids.toSet().union([request.auth.uid].toSet())
+        && request.resource.data.get('convites', []).toSet()
+             == resource.data.get('convites', []).toSet().difference([request.auth.token.email].toSet());
+
+      // A administração vê todos os negócios e pode apagar um de vez (D-92).
+      allow read, delete: if isAdmin();
+    }
+
+    // Pacotes da sincronização: a equipa só acrescenta. Só a administração apaga, ao apagar o negócio de vez.
+    match /negocios/{id}/pacotes/{pacote} {
+      allow read: if eDaGestao(id) || isAdmin();
+      allow create: if eDaGestao(id) && request.resource.data.recebidoEm == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Telemóveis ligados ao negócio e o contador das séries dos talões.
+    match /negocios/{id}/dispositivos/{dispositivo} {
+      allow read, write: if eDaGestao(id);
+      allow read, delete: if isAdmin();
+    }
+
+    // Plano e suspensão: a app do negócio só lê. Escreve a administração, na app ou na consola.
+    match /negocios/{id}/gestao/{doc} {
+      allow read: if eDaGestao(id) || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // Pedidos de plano: o negócio pede, a administração aprova ou recusa. Um por negócio: o último (D-92).
+    match /pedidosPlano/{id} {
+      allow read, update, delete: if isAdmin();
+      allow read: if request.auth != null && resource.data.uid == request.auth.uid;
+      allow create, update: if eDaGestao(id)
+        && request.resource.data.keys().hasOnly(['negocioId', 'nome', 'plano', 'valor', 'uid', 'conta', 'criadoEm', 'estado'])
+        && request.resource.data.negocioId == id
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.plano in ['pro', 'premium']
+        && request.resource.data.valor is int
+        && request.resource.data.nome is string && request.resource.data.nome.size() <= 100
+        && request.resource.data.estado == 'pendente'
+        && request.resource.data.criadoEm == request.time;
+    }
+
+    // Preços dos planos, em Kz por mês. Só a administração muda (D-94).
+    match /config/planos {
+      allow read: if request.auth != null;
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly(['pro', 'premium'])
+        && request.resource.data.pro is int && request.resource.data.pro > 0
+        && request.resource.data.premium is int && request.resource.data.premium > 0;
     }
 
   }

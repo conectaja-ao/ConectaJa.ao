@@ -393,9 +393,10 @@ const StatsSync = {
     // Providers + rating — public read, always works
     try {
       const providersSnap = await window.firebaseDb.collection('providers').where('type', '==', 'provider').get();
-      const totalProviders = providersSnap.size;
+      const activos = providersSnap.docs.filter(d => !estaSuspenso(d.data().suspensoAte));
+      const totalProviders = activos.length;
 
-      const rated = providersSnap.docs.filter(d => Number(d.data().reviews) > 0);
+      const rated = activos.filter(d => Number(d.data().reviews) > 0);
       let avgRating = 0;
       if (rated.length) {
         const sum = rated.reduce((s, d) => s + (Number(d.data().rating) || 0), 0);
@@ -795,6 +796,12 @@ const Auth = {
     }
 
     window.firebaseAuth.onAuthStateChanged(async fbUser => {
+      if (fbUser && await this._suspensa(fbUser.uid)) {
+        // Sai da conta; esta função volta a correr já sem utilizador.
+        await window.firebaseAuth.signOut();
+        return;
+      }
+
       if (fbUser) {
         // Use localStorage as a fast initial value while Firestore loads
         let type = localStorage.getItem('cj_type_' + fbUser.uid) || 'client';
@@ -836,6 +843,22 @@ const Auth = {
 
     this.bindRegisterForm();
     this.bindLoginForm();
+  },
+
+  // As regras do Firestore já recusam o que uma conta suspensa tente gravar; isto explica porquê.
+  async _suspensa(uid) {
+    if (!window.firebaseDb) return false;
+    try {
+      const doc = await window.firebaseDb.collection('suspensoes').doc(uid).get();
+      if (!doc.exists || !estaSuspenso(doc.data().ate)) return false;
+      const { motivo, ate } = doc.data();
+      const prazo = ate ? ` até ${new Date(ate).toLocaleDateString('pt-PT')}` : '';
+      // Mostrado por protectPages já sem sessão: nas páginas protegidas há um salto para o início pelo meio.
+      sessionStorage.setItem('cj_suspensa', `A tua conta está suspensa${prazo}. Motivo: ${motivo || 'não indicado'}. Para falar connosco usa a página Contacto.`);
+      return true;
+    } catch (_) {
+      return false; // sem rede: não bloqueia ninguém
+    }
   },
 
   onReady(cb) {
@@ -915,6 +938,12 @@ const Auth = {
       if (protected_.includes(current)) {
         Toast.warning('Por favor, faz login primeiro.');
         setTimeout(() => window.location.href = 'index.html', 1500);
+        return;
+      }
+      const suspensa = sessionStorage.getItem('cj_suspensa');
+      if (suspensa) {
+        sessionStorage.removeItem('cj_suspensa');
+        Toast.error(esc(suspensa), 20000);
       }
       return;
     }
@@ -1798,6 +1827,9 @@ const Geo = {
   getUserPos() { return this._userPos; },
 };
 
+// Conta suspensa pela administração. suspensoAte: 0 = sem data de fim; milissegundos = até essa data.
+const estaSuspenso = ate => ate === 0 || (typeof ate === 'number' && ate > Date.now());
+
 /* ============================================
    PROVIDERS DATA
 ============================================ */
@@ -1811,7 +1843,7 @@ const Providers = {
         .collection('providers')
         .where('type', '==', 'provider')
         .get();
-      this._cache = snap.docs.map(doc => {
+      this._cache = snap.docs.filter(doc => !estaSuspenso(doc.data().suspensoAte)).map(doc => {
         const d = doc.data();
         return {
           id: doc.id,
@@ -2281,7 +2313,7 @@ const ProfilePage = {
 
     try {
       const doc = await window.firebaseDb.collection('providers').doc(id).get();
-      if (!doc.exists || doc.data().type !== 'provider') throw new Error('not-found');
+      if (!doc.exists || doc.data().type !== 'provider' || estaSuspenso(doc.data().suspensoAte)) throw new Error('not-found');
       const d = doc.data();
       const provider = {
         id: doc.id,
@@ -2905,7 +2937,9 @@ const DashboardClient = {
                   ? `${o.providerName || 'O prestador'} aceitou o teu pedido com orçamento de ${Number(o.quote).toLocaleString('pt-AO')} Kz!`
                   : `O teu pedido foi aceite por ${o.providerName || 'o prestador'}! Aguarda o contacto.`,
                 in_progress: `${o.providerName || 'O prestador'} iniciou o trabalho!`,
-                cancelled: `O teu pedido foi recusado por ${o.providerName || 'o prestador'}.`,
+                cancelled: o.motivoCancelamento
+                  ? `A Conecta Já cancelou o teu pedido: ${esc(o.motivoCancelamento)}`
+                  : `O teu pedido foi recusado por ${o.providerName || 'o prestador'}.`,
                 completed: `Trabalho concluído por ${o.providerName || 'o prestador'}! Avalia a tua experiência.`,
               };
               if (msgs[o.status]) {
@@ -2938,6 +2972,7 @@ const DashboardClient = {
             ${o.message ? `<p><strong>Descrição:</strong> ${esc(o.message.length > 90 ? o.message.substring(0, 90) + '…' : o.message)}</p>` : ''}
             ${o.scheduledDate ? `<p><strong>Quando:</strong> <i class="ph ph-calendar" style="color: var(--brand-strong);font-size:.8em;"></i> ${esc(Orders.scheduleLabel(o))}</p>` : ''}
             ${o.quote ? `<p><strong>Orçamento:</strong> <span style="color:var(--color-accent);font-weight:800;">${Number(o.quote).toLocaleString('pt-AO')} Kz</span>${o.quoteNote ? ` <span style="color:var(--color-gray-500);font-size:.85em;">(${esc(o.quoteNote)})</span>` : ''}</p>` : ''}
+            ${o.status === 'cancelled' && o.motivoCancelamento ? `<p><strong>Cancelado pela Conecta Já:</strong> ${esc(o.motivoCancelamento)}</p>` : ''}
             <p class="order-date">${new Date(o.createdAt).toLocaleDateString('pt-AO')}</p>
             ${Orders.paymentBoxHTML(o)}
             ${o.status === 'completed' ? `
@@ -3114,6 +3149,7 @@ const DashboardProvider = {
             ${o.quote ? `<p><strong>Orçamento enviado:</strong> <span style="color:var(--color-accent);font-weight:800;">${Number(o.quote).toLocaleString('pt-AO')} Kz</span></p>` : ''}
             ${o.paymentStatus === 'held' ? `<p style="color:var(--color-accent);font-weight:700;font-size:.83rem;"><i class="ph ph-shield-check"></i> Pagamento Seguro retido — recebes ao concluir</p>` : ''}
             ${o.paymentStatus === 'released' ? `<p style="color:#059669;font-weight:700;font-size:.83rem;"><i class="ph ph-checks"></i> Pagamento recebido via Conecta Já</p>` : ''}
+            ${o.status === 'cancelled' && o.motivoCancelamento ? `<p><strong>Cancelado pela Conecta Já:</strong> ${esc(o.motivoCancelamento)}</p>` : ''}
             <p class="order-date">${new Date(o.createdAt).toLocaleDateString('pt-AO')}</p>
             <div class="order-actions" style="display:flex;gap:.5rem;margin-top:.75rem;flex-wrap:wrap;">
               ${o.status === 'pending' ? `
