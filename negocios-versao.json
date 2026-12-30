@@ -1,7 +1,7 @@
 {
-  "versionCode": 8,
-  "versionName": "1.0.7",
-  "bytes": 15569675,
-  "apk": "https://github.com/conectaja-ao/ConectaJa.ao/releases/download/negocios-v1.0.7/conectaja-negocios.apk",
-  "novidades": "Frescos ao peso: vende em gramas ou por valor em Kz, preço por kg e acerto de perda de peso. Teclado físico nos valores"
+  "versionCode": 9,
+  "versionName": "1.0.8",
+  "bytes": 15586807,
+  "apk": "https://github.com/conectaja-ao/ConectaJa.ao/releases/download/negocios-v1.0.8/conectaja-negocios.apk",
+  "novidades": "Mostra a tua loja na ConectaJá: os teus produtos e as tuas outras lojas passam para a Montra, mesmo que cries lá a conta depois"
 }
